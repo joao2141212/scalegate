@@ -1,0 +1,11 @@
+{
+  "name": "scalegate",
+  "version": "0.1.0",
+  "description": "Finds database access patterns that work with 100 rows and break with 100,000",
+  "type": "module",
+  "bin": { "scalegate": "bin/scalegate.js" },
+  "files": ["bin", "src"],
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test" },
+  "license": "MIT"
+}
