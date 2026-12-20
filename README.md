@@ -29,6 +29,25 @@ Exit code is 1 when a blocker is found, so it can gate a CI job or an editor hoo
 It reads table scan statistics, foreign keys, function bodies and `pg_stat_statements`.
 Use a read-only role.
 
+## Noise control
+
+* Files ignored by git are not scanned.
+* Foreign keys in your SQL tell a to-one embed from a child list.
+* A per-row function that only sees the ids passed in is a warning.
+* Only the last definition of each SQL function is checked; dropped functions are ignored.
+* `docs/`, `tests/`, `scripts/`, `examples/`, fixtures, `vendor/`, `tmp/` and `*.test.*` files are skipped and counted. Use `--all` to include them.
+* A timer of 30 seconds or more beside a realtime channel is a warning, not a blocker.
+* Polling findings show the projected load (`--users`, default 10000).
+
+## Adopting it in an existing project
+
+```
+node bin/scalegate.js . --write-baseline scalegate.baseline.json
+node bin/scalegate.js . --baseline scalegate.baseline.json
+```
+
+Old findings are counted as known. Only new ones fail the build.
+
 ## Reviewed exceptions
 
 ```ts

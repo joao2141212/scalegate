@@ -9,6 +9,72 @@ import { execFileSync } from 'node:child_process';
 const IGNORE_DIRS = new Set(['node_modules', 'dist', 'build', '.git', 'coverage', '.next', 'out']);
 const CODE_EXT = /\.(tsx|jsx|ts|js|mjs)$/;
 const ALLOW = /scale-ok:\s*\S/;
+// Code that never serves production traffic. Skipped by default, counted in the summary, scanned with includeAll.
+const NON_PRODUCTION = /(^|\/)(docs?|tests?|__tests__|__mocks__|e2e|scripts|examples?|fixtures|bench|benchmarks|vendor|tmp)\/|\.(test|spec|stories)\.[a-z]+$/i;
+export const isProduction = (relativePath) => !NON_PRODUCTION.test(relativePath.split(path.sep).join('/'));
+
+/** Replaces comments with same-length filler, so offsets and line numbers hold. String contents are kept. */
+export function maskComments(src, lang = 'js') {
+  const out = src.split('');
+  const line = lang === 'sql' ? '--' : '//';
+  let quote = null;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (quote) {
+      if (c === '\\' && lang === 'js') i++;
+      else if (c === quote || (c === '\n' && quote !== '`' && lang === 'js')) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"' || (c === '`' && lang === 'js')) { quote = c; continue; }
+    let end = -1;
+    if (src.startsWith(line, i)) { end = src.indexOf('\n', i); if (end < 0) end = src.length; }
+    else if (src.startsWith('/*', i)) { end = src.indexOf('*/', i + 2); end = end < 0 ? src.length : end + 2; }
+    if (end < 0) continue;
+    for (let k = i; k < end; k++) if (out[k] !== '\n') out[k] = '#';
+    i = end - 1;
+  }
+  return out.join('');
+}
+
+/** Text inside the parentheses opening at `open`, split on top-level commas. */
+function callArgs(src, open) {
+  const args = []; let depth = 0; let last = open + 1; let quote = null;
+  for (let i = open; i < src.length; i++) {
+    const c = src[i];
+    if (quote) { if (c === '\\') i++; else if (c === quote) quote = null; continue; }
+    if (c === "'" || c === '"' || c === '`') quote = c;
+    else if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c)) { if (--depth === 0) { args.push(src.slice(last, i)); return args.map(a => a.trim()).filter(Boolean); } }
+    else if (c === ',' && depth === 1) { args.push(src.slice(last, i)); last = i + 1; }
+  }
+  return [];
+}
+
+/** Milliseconds for a literal, a product of literals, or a constant declared in the same file. */
+function milliseconds(expr, src, depth = 0) {
+  if (!expr || depth > 3) return null;
+  let product = 1;
+  for (const part of expr.split('*').map(x => x.trim())) {
+    if (/^\d[\d_]*$/.test(part)) product *= Number(part.replaceAll('_', ''));
+    else if (/^[A-Za-z_]\w*$/.test(part)) {
+      const value = milliseconds(src.match(new RegExp(`const\\s+${part}\\s*=\\s*([\\w\\s*]+?)\\s*(?:;|\\n)`))?.[1], src, depth + 1);
+      if (value === null) return null;
+      product *= value;
+    } else return null;
+  }
+  return product;
+}
+
+/** Source files under `dir`. Inside a git repository, .gitignore is respected. */
+export function listFiles(dir) {
+  let listed;
+  try {
+    listed = execFileSync('git', ['-C', dir, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch { return walkFiles(dir); }
+  return listed.split('\0').filter(f => CODE_EXT.test(f) || f.endsWith('.sql'))
+    .filter(f => !f.split('/').some(part => IGNORE_DIRS.has(part)))
+    .map(f => path.join(dir, f)).filter(f => fs.existsSync(f));
+}
 
 export function walkFiles(dir, out = []) {
   let entries;
@@ -28,10 +94,12 @@ export function indexCatalog(sqlSources) {
     for (const m of src.matchAll(/create\s+(?:unique\s+)?index\s+(?:concurrently\s+)?(?:if\s+not\s+exists\s+)?\S+\s+on\s+(?:public\.)?"?([a-z_]\w*)"?\s*(?:using\s+(\w+)\s*)?\(([\s\S]*?)\)\s*(?:where[^;]*)?;/gi)) {
       const table = m[1].toLowerCase(); const body = m[3];
       if (/gin_trgm_ops|gist_trgm_ops/i.test(body)) {
-        const col = body.match(/^\s*"?([a-z_]\w*)"?\s+gi[ns]t?_trgm_ops/i);
-        if (col) trgm.add(`${table}.${col[1].toLowerCase()}`); else expr.push({ table, body: body.toLowerCase() });
+        const cols = [...body.matchAll(/(?:^|,)\s*"?([a-z_]\w*)"?\s+gi[ns]t?_trgm_ops/gi)];
+        if (cols.length) for (const c of cols) trgm.add(`${table}.${c[1].toLowerCase()}`); else expr.push({ table, body: body.toLowerCase() });
       } else {
-        for (const c of body.split(',')) { const cm = c.trim().match(/^"?([a-z_]\w*)"?/i); if (cm) btree.add(`${table}.${cm[1].toLowerCase()}`); }
+        // Only the leading column serves a lookup on that column alone.
+        const first = body.trim().match(/^"?([a-z_]\w*)"?/i);
+        if (first) btree.add(`${table}.${first[1].toLowerCase()}`);
       }
     }
   }
@@ -49,36 +117,96 @@ function add(out, file, src, at, rule, level, detail) {
   });
 }
 
-const summarize = (findings, extra) => {
-  const blockers = findings.filter(x => x.level === 'BLOCKER').length;
-  const reviewed = findings.filter(x => x.level === 'REVIEWED').length;
-  const warnings = findings.length - blockers - reviewed;
-  return { verdict: blockers ? 'FAIL' : warnings ? 'WARN' : 'PASS', summary: { blockers, warnings, reviewed, ...extra }, findings };
-};
-
-/** `sqlForIndexes` must hold every migration of the project so existing indexes are known. */
-export function staticScale({ files, sqlForIndexes = [], root = '' }) {
-  const idx = indexCatalog(sqlForIndexes);
-  const out = [];
-  for (const file of files) {
-    let src; try { src = fs.readFileSync(file, 'utf8'); } catch { continue; }
-    const name = root ? path.relative(root, file) : file;
-    if (file.endsWith('.sql')) scanSql(out, name, src, idx);
-    else scanCode(out, name, src, idx);
-  }
-  return summarize(out, { files: files.length });
+const ORDER = { BLOCKER: 0, WARNING: 1, KNOWN: 2, REVIEWED: 3 };
+function summarize(findings, extra) {
+  findings.sort((a, b) => ORDER[a.level] - ORDER[b.level]);
+  const count = (level) => findings.filter(x => x.level === level).length;
+  const blockers = count('BLOCKER'); const warnings = count('WARNING');
+  return { verdict: blockers ? 'FAIL' : warnings ? 'WARN' : 'PASS', summary: { blockers, warnings, reviewed: count('REVIEWED'), known: count('KNOWN'), ...extra }, findings };
 }
 
-export function scanCode(out, file, raw, idx) {
-  // Line comments are masked with same-length filler so offsets hold and a ';' inside a comment cannot cut a match window.
-  const src = raw.replace(/(^|[^:'"`])\/\/[^\n]*/g, (m, p) => p + '#'.repeat(m.length - p.length));
+const fingerprint = (x) => `${x.rule}|${x.where.replace(/:\d+$/, '')}|${x.excerpt ?? ''}`;
+
+/** Counted fingerprints of the current findings; line numbers are left out so edits above do not reopen them. */
+export function toBaseline(report) {
+  const base = {};
+  for (const x of report.findings) if (x.level !== 'REVIEWED') base[fingerprint(x)] = (base[fingerprint(x)] ?? 0) + 1;
+  return base;
+}
+
+/** Marks findings already in the baseline as KNOWN, so only new ones block. */
+export function applyBaseline(report, baseline) {
+  const left = { ...baseline };
+  const findings = report.findings.map((x) => {
+    const key = fingerprint(x);
+    if (x.level === 'REVIEWED' || !(left[key] > 0)) return x;
+    left[key]--;
+    return { ...x, level: 'KNOWN' };
+  });
+  const { blockers, warnings, reviewed, known, ...extra } = report.summary;
+  return summarize(findings, extra);
+}
+
+/** Signature of every SQL function that is still live: the last definition wins and a later DROP removes it. */
+function liveDefinitions(sources) {
+  const live = new Map();
+  for (const { name: file, src } of sources) {
+    const clean = maskComments(src, 'sql');
+    const events = [];
+    for (const m of clean.matchAll(/create\s+(?:or\s+replace\s+)?function\s+(?:public\.)?"?([a-z_]\w*)"?\s*(?=\()/gi)) {
+      const signature = callArgs(clean, m.index + m[0].length).map(a => a.replace(/\s+(default\s|=)[\s\S]*$/i, '').replace(/\s+/g, ' ').toLowerCase()).join(',');
+      events.push({ at: m.index, name: m[1].toLowerCase(), signature });
+    }
+    for (const m of clean.matchAll(/drop\s+function\s+(?:if\s+exists\s+)?(?:public\.)?"?([a-z_]\w*)"?/gi)) events.push({ at: m.index, name: m[1].toLowerCase(), drop: true });
+    for (const e of events.sort((a, b) => a.at - b.at)) {
+      if (e.drop) { for (const key of live.keys()) if (key.startsWith(`${e.name}(`)) live.delete(key); }
+      else live.set(`${e.name}(${e.signature})`, `${file}@${e.at}`);
+    }
+  }
+  return new Set(live.values());
+}
+
+/** "child>parent" pairs from foreign keys, used to tell a to-one embed (no row order to care about) from a child list. */
+export function foreignKeys(sqlSources) {
+  const pairs = new Set();
+  for (const src of sqlSources) {
+    for (const t of src.matchAll(/(?:create\s+table\s+(?:if\s+not\s+exists\s+)?|alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?)(?:public\.)?"?([a-z_]\w*)"?([^;]*);/gi))
+      for (const r of t[2].matchAll(/references\s+(?:public\.)?"?([a-z_]\w*)"?/gi)) pairs.add(`${t[1].toLowerCase()}>${r[1].toLowerCase()}`);
+  }
+  return pairs;
+}
+
+/** `sqlForIndexes` must hold every migration of the project so existing indexes are known. */
+export function staticScale({ files, sqlForIndexes = [], root = '', includeAll = false, users = 10_000 }) {
+  const masked = sqlForIndexes.map(s => maskComments(s, 'sql'));
+  const idx = indexCatalog(masked);
+  const refs = foreignKeys(masked);
+  const out = [];
+  const nameOf = (file) => (root ? path.relative(root, file) : file);
+  const scanned = includeAll ? files : files.filter(f => isProduction(nameOf(f)));
+  const sources = [];
+  for (const file of [...scanned].sort()) {
+    try { sources.push({ name: nameOf(file), src: fs.readFileSync(file, 'utf8') }); } catch { /* unreadable file */ }
+  }
+  const live = liveDefinitions(sources.filter(s => s.name.endsWith('.sql')));
+  for (const { name, src } of sources) {
+    if (name.endsWith('.sql')) scanSql(out, name, src, idx, live);
+    else scanCode(out, name, src, idx, { users, refs });
+  }
+  return summarize(out, { files: sources.length, skipped: files.length - scanned.length });
+}
+
+export function scanCode(out, file, raw, idx, { users = 10_000, refs = new Set() } = {}) {
+  const src = maskComments(raw);
   const hit = (at, rule, level, detail) => add(out, file, raw, at, rule, level, detail);
   const tableAt = (pos) => [...src.slice(0, pos).matchAll(/\.from\(\s*['"`]([a-z_]\w*)['"`]\s*\)/g)].pop()?.[1];
 
   for (const m of src.matchAll(/\.ilike\(\s*['"`]([a-z_]\w*)['"`]\s*,\s*[`'"]%/g)) {
     const table = tableAt(m.index);
+    // With the table unresolved, an index on a column of the same name lowers this to a warning.
+    const elsewhere = !table && [...idx.trgm].some(k => k.endsWith(`.${m[1]}`));
     if (!table || !idx.trgm.has(`${table}.${m[1]}`))
-      hit(m.index, 'contains-without-trigram', 'BLOCKER', `ILIKE '%...%' on ${table ?? '?'}.${m[1]} without a trigram index scans the whole table. Fix: create index on ${table ?? '<table>'} using gin (${m[1]} gin_trgm_ops).`);
+      hit(m.index, 'contains-without-trigram', elsewhere ? 'WARNING' : 'BLOCKER', `ILIKE '%...%' on ${table ?? '?'}.${m[1]} without a trigram index scans the whole table. Fix: create index on ${table ?? '<table>'} using gin (${m[1]} gin_trgm_ops).`);
   }
   for (const m of src.matchAll(/\.or\(\s*`([^`]*ilike\.%[^`]*)`/g)) {
     const table = tableAt(m.index);
@@ -89,10 +217,22 @@ export function scanCode(out, file, raw, idx) {
   for (const m of src.matchAll(/(?:PAGE_SIZE\s*=\s*|\.limit\(\s*)(\d{3,})/g))
     if (Number(m[1]) >= 500)
       hit(m.index, 'whole-list-on-client', 'BLOCKER', `page or limit of ${m[1]} rows. Fix: keyset pagination on the server and list virtualization.`);
-  for (const m of src.matchAll(/setInterval\s*\([\s\S]{0,400}?(fetch\(|\.from\(|\.rpc\(|reload|refresh)/g))
-    hit(m.index, 'polling', 'BLOCKER', 'data read inside setInterval: users x tabs / interval requests even when nothing changed. Fix: realtime, broadcast or event invalidation.');
+  const hasPush = /\.channel\(|\.subscribe\(|new\s+(?:EventSource|WebSocket)\b/.test(src);
+  for (const m of src.matchAll(/setInterval\s*(?=\()/g)) {
+    const args = callArgs(src, m.index + m[0].length);
+    const [callback, delay] = [args[0] ?? '', args[1]];
+    if (!/fetch\w*\(|\.from\(|\.rpc\(|reload|refresh/i.test(callback)) continue;
+    const ms = milliseconds(delay, src);
+    const load = ms ? `${users} open clients every ${ms / 1000}s = ${Math.round(users / (ms / 1000))} requests/s` : 'interval not resolved in this file';
+    // A slow timer next to a push channel is a safety net, not the delivery path.
+    if (hasPush && (ms >= 30_000 || (!ms && /fallback/i.test(`${delay} ${src.slice(Math.max(0, m.index - 80), m.index)}`))))
+      hit(m.index, 'polling-fallback', 'WARNING', `timer kept as a safety net beside a push channel: ${load}. Run it only while the channel is down.`);
+    else hit(m.index, 'polling', 'BLOCKER', `data read inside setInterval: ${load}, even when nothing changed. Fix: realtime, broadcast or event invalidation.`);
+  }
   for (const m of src.matchAll(/\.select\(\s*['"`][^'"`]*\b([a-z_]+_(?:items|lines))\(\*?[^)]*\)[^'"`]*['"`]\s*\)([\s\S]{0,300}?)(?=\n\s*\n|;|\bconst\b|\breturn\b)/g))
-    if (!new RegExp(`referencedTable:\\s*['"\`][^'"\`]*${m[1]}`).test(m[2]))
+    // The queried table holds the foreign key: the embed returns one row, not a list.
+    if (refs.has(`${tableAt(m.index + 1) ?? tableAt(m.index)}>${m[1]}`)) continue;
+    else if (!new RegExp(`referencedTable:\\s*['"\`][^'"\`]*${m[1]}`).test(m[2]))
       hit(m.index, 'unordered-children', 'BLOCKER', `${m[1]} embedded without ORDER BY: row order may change after an UPDATE. Fix: .order(<column>, { referencedTable: '${m[1]}' }).`);
   for (const m of src.matchAll(/for\s*(?:await\s*)?\([^)]*\)\s*\{([\s\S]{0,500}?)\}/g))
     if (/await[\s\S]{0,80}?(\.from\(|fetch\(|\.rpc\()/.test(m[1]))
@@ -101,28 +241,36 @@ export function scanCode(out, file, raw, idx) {
     hit(m.index, 'exact-count', 'WARNING', "count:'exact' recounts the whole filtered set on every request. Use 'planned' or 'estimated' unless the total is shown.");
 }
 
-export function scanSql(out, file, src, idx) {
+export function scanSql(out, file, raw, idx, live = null) {
+  const src = maskComments(raw, 'sql');
+  const hit = (at, rule, level, detail) => add(out, file, raw, at, rule, level, detail);
   for (const fn of src.matchAll(/create\s+(?:or\s+replace\s+)?function\s+(?:public\.)?"?([a-z_]\w*)"?([\s\S]*?)\$(\w*)\$([\s\S]*?)\$\3\$/gi)) {
     const name = fn[1]; const body = fn[4]; const at = fn.index;
+    if (live && !live.has(`${file}@${at}`)) continue; // superseded or dropped by a later statement
     const perRow = body.match(/(?:where|lateral)[\s\S]{0,400}?\b(\w*(?:norm|lower|unaccent|translate)\w*)\s*\(\s*(?:concat_ws|coalesce|[a-z]\.)/i);
     if (perRow) {
       const indexed = idx.expr.some(e => e.body.includes(perRow[1].toLowerCase()));
-      const prefiltered = /=\s*any\s*\(|candidates/i.test(body);
-      if (!indexed || !prefiltered)
-        add(out, file, src, at, 'function-per-row', 'BLOCKER', `${name}: ${perRow[1]}() runs on every row of the filter. Fix: expression index on the same expression and a candidate set taken from the index first.`);
+      const byIds = /\.id\s*=\s*any\s*\(/i.test(body);
+      if (byIds && !indexed)
+        hit(at, 'function-per-row-on-candidates', 'WARNING', `${name}: ${perRow[1]}() runs per row, but only on the ids passed in. Keep that candidate set bounded.`);
+      else if (!indexed || !/=\s*any\s*\(|candidates/i.test(body))
+        hit(at, 'function-per-row', 'BLOCKER', `${name}: ${perRow[1]}() runs on every row of the filter. Fix: expression index on the same expression and a candidate set taken from the index first.`);
     }
     for (const m of body.matchAll(/([a-z_]+)\.([a-z_]\w*)\s+i?like\s+'%'\s*\|\|/gi)) {
       const col = m[2].toLowerCase();
       if (![...idx.trgm].some(k => k.endsWith(`.${col}`)) && !idx.expr.some(e => e.body.includes(col)))
-        add(out, file, src, at, 'contains-without-trigram', 'BLOCKER', `${name}: LIKE '%...%' on ${col} without a trigram index.`);
+        hit(at, 'contains-without-trigram', 'BLOCKER', `${name}: LIKE '%...%' on ${col} without a trigram index.`);
     }
     if (/language\s+sql/i.test(fn[0]) && /like\s+'%'\s*\|\|\s*[a-z_]+\.[a-z_]+/i.test(body))
-      add(out, file, src, at, 'search-term-from-join', 'BLOCKER', `${name}: the LIKE term comes from a CTE or join column, so the planner may skip the trigram index. Fix: plpgsql with a variable.`);
+      hit(at, 'search-term-from-join', 'BLOCKER', `${name}: the LIKE term comes from a CTE or join column, so the planner may skip the trigram index. Fix: plpgsql with a variable.`);
   }
   for (const t of src.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?"?([a-z_]\w*)"?\s*\(([\s\S]*?)\);/gi))
     for (const c of t[2].matchAll(/^\s*"?([a-z_]\w*)"?\s+\w+[^,\n]*?references\s/gim)) {
       const key = `${t[1].toLowerCase()}.${c[1].toLowerCase()}`;
-      if (!idx.btree.has(key)) add(out, file, src, t.index, 'foreign-key-without-index', 'WARNING', `${key} has no index: joins and cascading deletes scan the table.`);
+      const col = c[1].toLowerCase();
+      const covered = /\b(primary\s+key|unique)\b/i.test(t[2].slice(c.index).split(/,|\n/).find(x => x.trim()) ?? '')
+        || new RegExp(`(primary\\s+key|unique)\\s*\\(\\s*"?${col}\\b`, 'i').test(t[2]);
+      if (!covered && !idx.btree.has(key)) hit(t.index, 'foreign-key-without-index', 'WARNING', `${key} has no index: joins and cascading deletes scan the table.`);
     }
 }
 
@@ -164,8 +312,8 @@ export function liveScale({ sqlCmd, minRows = 1000 }) {
 
 export function render(report, title = 'scalegate') {
   const s = report.summary;
-  const lines = [`${title}: ${report.verdict} (blockers ${s.blockers}, warnings ${s.warnings}, reviewed ${s.reviewed})`];
-  for (const x of report.findings) lines.push(`  [${x.level}][${x.rule}] ${x.where}${x.excerpt ? ` | ${x.excerpt}` : ''}\n      ${x.detail}`);
+  const lines = [`${title}: ${report.verdict} (blockers ${s.blockers}, warnings ${s.warnings}, reviewed ${s.reviewed}, known ${s.known}${s.skipped ? `, skipped ${s.skipped} non-production files` : ''})`];
+  for (const x of report.findings.filter(f => f.level !== 'KNOWN')) lines.push(`  [${x.level}][${x.rule}] ${x.where}${x.excerpt ? ` | ${x.excerpt}` : ''}\n      ${x.detail}`);
   lines.push('Reviewed exception: add `scale-ok: <reason>` on the line or the line above.');
   return lines.join('\n');
 }
